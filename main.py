@@ -11,6 +11,7 @@ import difflib
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from dotenv import load_dotenv
 from tavily import TavilyClient
+import sqlite3
 
 load_dotenv()
 
@@ -46,6 +47,7 @@ app = FastAPI(title="SearchX")
 
 INDEX_FILE = "data/index.json"
 INVERTED_INDEX_FILE = "data/inverted_index.json"
+SQLITE_INDEX_FILE = "data/searchx_index.sqlite3"
 
 K1 = 1.5
 B = 0.75
@@ -136,13 +138,43 @@ def load_documents():
         return json.load(file)
 
 
-@lru_cache(maxsize=1)
-def load_inverted_index():
-    if not os.path.exists(INVERTED_INDEX_FILE):
-        return {}
 
-    with open(INVERTED_INDEX_FILE, "r", encoding="utf-8") as file:
-        return json.load(file)
+@lru_cache(maxsize=1)
+def load_sqlite_metadata():
+    if not os.path.exists(SQLITE_INDEX_FILE):
+        raise FileNotFoundError(f"SQLite index not found: {SQLITE_INDEX_FILE}")
+    with sqlite3.connect(SQLITE_INDEX_FILE) as connection:
+        return dict(connection.execute("SELECT key, value FROM metadata").fetchall())
+
+
+@lru_cache(maxsize=1)
+def load_sqlite_vocabulary():
+    with sqlite3.connect(SQLITE_INDEX_FILE) as connection:
+        return tuple(row[0] for row in connection.execute("SELECT word FROM terms").fetchall())
+
+
+def get_sqlite_postings(words):
+    result = {}
+    with sqlite3.connect(SQLITE_INDEX_FILE) as connection:
+        for word in words:
+            rows = connection.execute(
+                """SELECT doc_id, title_tf, content_tf, document_length,
+                          title_positions, content_positions
+                   FROM postings WHERE word = ?""",
+                (word,)
+            ).fetchall()
+            result[word] = {
+                str(doc_id): {
+                    "title": title_tf,
+                    "content": content_tf,
+                    "document_length": document_length,
+                    "title_positions": json.loads(title_positions),
+                    "content_positions": json.loads(content_positions)
+                }
+                for doc_id, title_tf, content_tf, document_length,
+                    title_positions, content_positions in rows
+            }
+    return result
 
 
 def normalize_text(text):
@@ -150,9 +182,9 @@ def normalize_text(text):
     return " ".join(words)
 
 
-def correct_spelling(query, inverted_index):
+def correct_spelling(query, vocabulary):
     words = normalize_text(query).split()
-    known_words = set(inverted_index.keys())
+    known_words = set(vocabulary)
 
     corrected_words = []
 
@@ -339,17 +371,15 @@ def search(q: str = Query(..., min_length=1), original: bool = False):
 
     original_query = q
     documents = load_documents()
-    index_data = load_inverted_index()
+    metadata = load_sqlite_metadata()
 
-    inverted_index = index_data.get("inverted_index", {})
-
-    corrected_query = q if original else correct_spelling(q, inverted_index)
+    corrected_query = (
+        q if original else correct_spelling(q, load_sqlite_vocabulary())
+    )
     q = corrected_query
 
-    total_documents = index_data.get("total_documents", 0)
-    average_document_length = index_data.get(
-        "average_document_length", 0
-    )
+    total_documents = int(metadata.get("total_documents", 0))
+    average_document_length = float(metadata.get("average_document_length", 0))
 
     stop_words = {
         "is", "the", "a", "an", "of", "in",
@@ -368,6 +398,8 @@ def search(q: str = Query(..., min_length=1), original: bool = False):
         query_words = list(dict.fromkeys(all_words))
 
     exact_phrase = " ".join(all_words)
+
+    inverted_index = get_sqlite_postings(query_words)
 
     scores = {}
     matched_words = {}
@@ -1414,33 +1446,26 @@ def search_shopping(q: str = Query(..., min_length=1)):
 
 @app.get("/suggest")
 def suggest(q: str = Query(..., min_length=1)):
-
-    index_data = load_inverted_index()
-    inverted_index = index_data.get("inverted_index", {})
-
     query_parts = normalize_text(q).split()
-
     if not query_parts:
         return {"query": q, "suggestions": []}
 
     prefix = query_parts[-1]
 
-    if prefix in inverted_index:
-        return {"query": q, "suggestions": []}
+    with sqlite3.connect(SQLITE_INDEX_FILE) as connection:
+        exact_match = connection.execute(
+            "SELECT 1 FROM terms WHERE word = ? LIMIT 1",
+            (prefix,)
+        ).fetchone()
 
-    matches = []
+        if exact_match:
+            return {"query": q, "suggestions": []}
 
-    for word, documents in inverted_index.items():
-        if word.startswith(prefix) and word != prefix:
-            matches.append((word, len(documents)))
+        matches = connection.execute(
+            """SELECT word FROM terms
+               WHERE substr(word, 1, ?) = ? AND word != ?
+               ORDER BY document_frequency DESC, word ASC LIMIT 8""",
+            (len(prefix), prefix, prefix)
+        ).fetchall()
 
-    matches.sort(key=lambda item: (-item[1], item[0]))
-
-    suggestions = [
-        word for word, frequency in matches[:8]
-    ]
-
-    return {
-        "query": q,
-        "suggestions": suggestions
-    }
+    return {"query": q, "suggestions": [row[0] for row in matches]}
