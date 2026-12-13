@@ -1,0 +1,25 @@
+# Secrets
+.env
+
+# Python environment and cache
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Backup files
+*.bak
+*.before_*
+*.news_backup
+*.shopping_backup*
+*_backup*
+*_before_*
+static_before_*
+
+# Generated large index
+data/inverted_index.json
+
+# Temporary files
+.DS_Store
+1
