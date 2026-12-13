@@ -1300,6 +1300,7 @@ def search_shopping(q: str = Query(..., min_length=1)):
 
         results = []
         seen = set()
+        print("SHOPPING DEBUG: Tavily results =", sum(len(r.get("results", [])) for r in responses))
 
         for response in responses:
             for item in response.get("results", []):
@@ -1344,6 +1345,8 @@ def search_shopping(q: str = Query(..., min_length=1)):
 
             if len(results) >= 30:
                 break
+
+        print("SHOPPING DEBUG: After URL filtering =", len(results))
 
         # Fetch product pages concurrently for faster image and price extraction.
         from concurrent.futures import ThreadPoolExecutor
@@ -1424,6 +1427,9 @@ def search_shopping(q: str = Query(..., min_length=1)):
 
         with ThreadPoolExecutor(max_workers=8) as executor:
             results = list(executor.map(extract_product_details, results))
+
+        print("SHOPPING DEBUG: Images extracted =", sum(bool(p["image_url"]) for p in results))
+        print("SHOPPING DEBUG: Products before image filtering =", len(results))
 
         # Hide products without an available product image.
         results = [product for product in results if product["image_url"]]
