@@ -1497,12 +1497,29 @@ def search_shopping(q: str = Query(..., min_length=1)):
                     continue
                 seen.add(key)
 
+                # Use images already returned by Tavily for this product.
+                product_images = item.get("images", []) if isinstance(item, dict) else []
+                image_url = ""
+
+                for candidate in product_images:
+                    if (
+                        isinstance(candidate, str)
+                        and candidate.startswith("https://")
+                        and "rukmin" in candidate
+                        and "/image/" in candidate
+                        and not any(x in candidate.lower() for x in [
+                            "internalised", "transparent", ".svg"
+                        ])
+                    ):
+                        image_url = candidate
+                        break
+
                 results.append({
                     "title": title,
                     "url": url,
                     "content": content[:220],
                     "source": host.removeprefix("www."),
-                    "image_url": "",
+                    "image_url": image_url,
                     "price": extracted_price
                 })
 
@@ -1513,117 +1530,6 @@ def search_shopping(q: str = Query(..., min_length=1)):
                 break
 
         print("SHOPPING DEBUG: After URL filtering =", len(results))
-
-        # Fetch product pages concurrently for faster image and price extraction.
-        from concurrent.futures import ThreadPoolExecutor
-
-        def extract_product_details(product):
-            try:
-                request = Request(
-                    product["url"],
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
-                        "Accept": "text/html,application/xhtml+xml"
-                    }
-                )
-
-                with urlopen(request, timeout=3) as page:
-                    page_html = page.read(500000).decode(
-                        "utf-8", errors="ignore"
-                    )
-
-                parser = MetaParser()
-                parser.feed(page_html)
-                meta = parser.meta
-
-                image = (
-                    meta.get("og:image")
-                    or meta.get("twitter:image")
-                    or meta.get("twitter:image:src")
-                )
-
-                price = (
-                    meta.get("product:price:amount")
-                    or meta.get("og:price:amount")
-                    or meta.get("price")
-                )
-
-                for raw_json in parser.jsonld:
-                    try:
-                        data = json.loads(raw_json)
-                        product_data = find_product_data(data)
-
-                        if not product_data:
-                            continue
-
-                        json_image = product_data.get("image")
-                        if isinstance(json_image, list):
-                            json_image = json_image[0] if json_image else ""
-
-                        if isinstance(json_image, dict):
-                            json_image = json_image.get("url", "")
-
-                        image = image or json_image
-
-                        offers = product_data.get("offers", {})
-                        if isinstance(offers, list):
-                            offers = offers[0] if offers else {}
-
-                        if isinstance(offers, dict):
-                            price = price or offers.get("price")
-
-                        break
-                    except (ValueError, TypeError, KeyError):
-                        continue
-
-                if image:
-                    image = urljoin(product["url"], html.unescape(str(image)))
-                    if image.startswith(("https://", "http://")):
-                        product["image_url"] = image
-
-                if price:
-                    price = str(price).replace(",", "").strip()
-                    if re.fullmatch(r'[0-9]+(?:\.[0-9]{1,2})?', price):
-                        product["price"] = price
-
-            except Exception as error:
-                print(
-                    "SHOPPING IMAGE FETCH ERROR:",
-                    product.get("url", ""),
-                    repr(error),
-                    flush=True
-                )
-
-            return product
-
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            results = list(executor.map(extract_product_details, results))
-
-        # Fetch Amazon images using each exact product title.
-        for product in results:
-            if product.get("image_url") or "amazon.in" not in product.get("source", ""):
-                continue
-
-            try:
-                image_data = cached_tavily_search(
-                    product["title"],
-                    search_depth="basic",
-                    max_results=3,
-                    include_domains=["amazon.in"],
-                    include_images=True
-                )
-
-                for image_url in image_data.get("images", []):
-                    if (
-                        isinstance(image_url, str)
-                        and image_url.startswith("https://")
-                        and "media-amazon.com" in image_url
-                    ):
-                        product["image_url"] = image_url
-                        break
-
-            except Exception as error:
-                print("SHOPPING DEBUG: Amazon image lookup failed:", error)
 
         print("SHOPPING DEBUG: Images extracted =", sum(bool(p["image_url"]) for p in results))
         print("SHOPPING DEBUG: Products before image filtering =", len(results))
