@@ -1586,8 +1586,13 @@ def search_shopping(q: str = Query(..., min_length=1)):
                     if re.fullmatch(r'[0-9]+(?:\.[0-9]{1,2})?', price):
                         product["price"] = price
 
-            except Exception:
-                pass
+            except Exception as error:
+                print(
+                    "SHOPPING IMAGE FETCH ERROR:",
+                    product.get("url", ""),
+                    repr(error),
+                    flush=True
+                )
 
             return product
 
