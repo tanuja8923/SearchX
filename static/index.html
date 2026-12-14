@@ -1204,20 +1204,23 @@ async function performSearch(useOriginal = false) {
                                         product.image_url
                                         ? `<img src="${safeURL(product.image_url)}"
                                                 alt="${escapeHTML(product.title)}"
-                                                loading="lazy"
-                                                onerror="this.closest('.shopping-result').remove();">`
+                                                loading="eager"
+                                                decoding="async"
+                                                referrerpolicy="no-referrer"
+                                                onerror="this.style.display='none'; this.parentElement.innerHTML='<span class=&quot;shopping-no-image&quot;>Image unavailable</span>';">`
                                         : `<span class="shopping-no-image">Image unavailable</span>`
                                     }
                                 </div>
                                 <div class="shopping-product-info">
                                     <div class="shopping-result-source">${escapeHTML(product.source)}</div>
                                     <h3>${escapeHTML(product.title)}</h3>
-                                    ${
-                                        product.price
-                                        ? `<div class="shopping-price">₹${escapeHTML(product.price)}</div>`
-                                        : ""
-                                    }
-                                    <p>${escapeHTML(product.content || "")}</p>
+                                    <div class="shopping-price">
+                                        ${
+                                            product.price
+                                            ? `₹${escapeHTML(product.price)}`
+                                            : "Check Price on Flipkart"
+                                        }
+                                    </div>
                                     <div class="shopping-visit">View product ↗</div>
                                 </div>
                             </a>

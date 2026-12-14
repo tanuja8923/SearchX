@@ -817,7 +817,10 @@ def search_videos(q: str = Query(..., min_length=1)):
                 title = (item.get("title") or "").strip()
                 content = (item.get("content") or "").strip()
 
-                if not url or not title:
+                if not url:
+                    continue
+
+                if not title and "meesho.com" not in url.lower():
                     continue
 
                 try:
@@ -1171,28 +1174,50 @@ def search_shopping(q: str = Query(..., min_length=1)):
         from urllib.request import Request, urlopen
         from urllib.parse import urljoin
 
-        domains = [
-            "amazon.in", "flipkart.com", "myntra.com",
-            "meesho.com", "croma.com", "reliancedigital.com",
-            "tatacliq.com", "ajio.com"
+        # Search Flipkart using multiple variations for more product coverage.
+        responses = []
+
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        search_queries = [
+            f"{q} individual product model buy online India",
+            f"best selling {q} products models India Flipkart",
+            f"popular latest {q} models specifications India"
         ]
 
-        # Single shopping search for faster responses and lower API usage.
-        responses = [
-            cached_tavily_search(
-                f"{q} individual product model buy online India",
-                search_depth="basic",
-                max_results=20,
-                include_domains=domains
-            )
-        ]
+        def search_flipkart(query):
+            try:
+                return cached_tavily_search(
+                    query,
+                    search_depth="basic",
+                    max_results=20,
+                    include_domains=["flipkart.com"],
+                    include_images=True
+                )
+            except Exception as error:
+                print(f"SHOPPING DEBUG: Flipkart search failed: {error}")
+                return {"results": []}
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [
+                executor.submit(search_flipkart, query)
+                for query in search_queries
+            ]
+
+            for future in as_completed(futures):
+                try:
+                    responses.append(future.result())
+                except Exception as error:
+                    print("SHOPPING DEBUG: Search failed:", error)
+
 
         generic_words = (
             "online shopping", "shop online", "buy laptops online",
             "laptops online", "budget laptops", "all products",
             "product categories", "best prices in india",
             "home page", "great indian festival", "business deals",
-            "electronics store", "shop by category", "refurbished laptops"
+            "electronics store", "shop by category", "refurbished laptops",
+            "buy products online", "all categories"
         )
 
         blocked_paths = (
@@ -1229,9 +1254,73 @@ def search_shopping(q: str = Query(..., min_length=1)):
                 return "/p/" in lower_path or "/product/" in lower_path
 
             if host.endswith("meesho.com"):
-                return "/pr" in lower_path
+                return "/p/" in lower_path
 
             return False
+
+        def clean_product_title(title, url, host, path):
+            generic = any(word in title.lower() for word in generic_words)
+
+            if host.endswith("meesho.com") and (
+                not title or generic or title.lower().startswith("http")
+            ):
+                slug = path.split("/p/")[0].rstrip("/").split("/")[-1]
+
+                if not slug:
+                    return ""
+
+                title = slug.replace("-", " ").replace("_", " ")
+                title = " ".join(title.split()).title()
+
+            elif host.endswith("flipkart.com") and generic:
+                slug = path.split("/p/")[0].rstrip("/").split("/")[-1]
+
+                if not slug or slug.lower() == "product":
+                    return ""
+
+                title = slug.replace("-", " ").replace("_", " ")
+                title = " ".join(title.split()).title()
+
+                replacements = {
+                    "Intel Core I3": "Intel Core i3",
+                    "Intel Core I5": "Intel Core i5",
+                    "Intel Core I7": "Intel Core i7",
+                    "Intel Core I9": "Intel Core i9",
+                    "Amd": "AMD",
+                    "Hp ": "HP ",
+                    "Asus ": "ASUS ",
+                    "Lenovo ": "Lenovo ",
+                    "Dell ": "DELL ",
+                    "Ssd": "SSD",
+                    "Hdd": "HDD",
+                    "Gb": "GB",
+                    "Tb": "TB",
+                    "Rtx": "RTX",
+                    "Gtx": "GTX",
+                    "Oled": "OLED",
+                    "Windows": "Windows"
+                }
+
+                for old, new in replacements.items():
+                    title = title.replace(old, new)
+
+            elif generic:
+                return ""
+
+            title = re.sub(
+                r"\s+Rs\.?\s*[0-9,]+.*$",
+                "",
+                title,
+                flags=re.IGNORECASE
+            )
+            title = re.sub(
+                r"\s+-\s+Buy\b.*$",
+                "",
+                title,
+                flags=re.IGNORECASE
+            )
+
+            return title.strip()
 
         class MetaParser(HTMLParser):
             def __init__(self):
@@ -1323,10 +1412,87 @@ def search_shopping(q: str = Query(..., min_length=1)):
                 if not is_product_url(url, host, path):
                     continue
 
-                if any(word in title.lower() for word in generic_words):
+                # Extract price from the original title before cleaning it.
+                price_match = re.search(
+                    r"\bRs\.?\s*([0-9,]+(?:\.[0-9]{1,2})?)",
+                    title,
+                    flags=re.IGNORECASE
+                )
+                extracted_price = (
+                    price_match.group(1).replace(",", "")
+                    if price_match else ""
+                )
+
+                title = clean_product_title(title, url, host, path)
+
+                if not title:
                     continue
 
-                key = normalize_url(url)
+                # Reject products unrelated to the user's shopping query.
+                query_terms = set(normalize_text(q).split())
+                title_terms = set(normalize_text(title).split())
+
+                category_groups = {
+                    "laptop": {"laptop", "notebook", "macbook", "chromebook"},
+                    "phone": {"phone", "smartphone", "iphone", "mobile"},
+                    "watch": {"watch", "smartwatch"},
+                    "headphone": {"headphone", "headphones", "earbuds", "earphone"},
+                    "tablet": {"tablet", "ipad"},
+                    "shoes": {"shoe", "shoes", "sneaker", "sneakers"},
+                    "shirt": {"shirt", "shirts", "tshirt", "t-shirt"},
+                    "backpack": {"backpack", "rucksack", "bag", "bags"}
+                }
+
+                query_categories = [
+                    words for words in category_groups.values()
+                    if query_terms.intersection(words)
+                ]
+
+                if query_categories:
+                    if not any(title_terms.intersection(words) for words in query_categories):
+                        continue
+
+                    category_name = next(
+                        (
+                            name for name, words in category_groups.items()
+                            if query_terms.intersection(words)
+                        ),
+                        None
+                    )
+
+                    accessory_terms = {
+                        "laptop": {
+                            "backpack", "rucksack", "sleeve", "briefcase",
+                            "charger", "adapter", "mouse", "keyboard",
+                            "cooling", "stand", "skin", "skins",
+                            "cover", "covers", "bag", "bags",
+                            "accessories", "case", "cases",
+                            "sleeves", "pouch", "pouches"
+                        },
+                        "phone": {
+                            "case", "cover", "charger", "cable",
+                            "screen", "protector", "holder"
+                        },
+                        "watch": {"strap", "band", "protector", "cover"},
+                        "tablet": {"case", "cover", "stand", "protector"}
+                    }
+
+                    if (
+                        category_name in accessory_terms
+                        and title_terms.intersection(accessory_terms[category_name])
+                    ):
+                        continue
+                elif query_terms and not query_terms.intersection(title_terms):
+                    continue
+                    continue
+
+                # Flipkart product IDs remain the same across duplicate URLs.
+                if host.endswith("flipkart.com"):
+                    product_id = path.split("/p/")[-1].strip("/").split("/")[0]
+                    key = f"flipkart:{product_id}" if product_id else normalize_url(url)
+                else:
+                    key = normalize_url(url)
+
                 if key in seen:
                     continue
                 seen.add(key)
@@ -1337,7 +1503,7 @@ def search_shopping(q: str = Query(..., min_length=1)):
                     "content": content[:220],
                     "source": host.removeprefix("www."),
                     "image_url": "",
-                    "price": ""
+                    "price": extracted_price
                 })
 
                 if len(results) >= 30:
@@ -1417,7 +1583,7 @@ def search_shopping(q: str = Query(..., min_length=1)):
 
                 if price:
                     price = str(price).replace(",", "").strip()
-                    if re.fullmatch(r'[0-9]+(?:\\.[0-9]{1,2})?', price):
+                    if re.fullmatch(r'[0-9]+(?:\.[0-9]{1,2})?', price):
                         product["price"] = price
 
             except Exception:
@@ -1428,11 +1594,37 @@ def search_shopping(q: str = Query(..., min_length=1)):
         with ThreadPoolExecutor(max_workers=8) as executor:
             results = list(executor.map(extract_product_details, results))
 
+        # Fetch Amazon images using each exact product title.
+        for product in results:
+            if product.get("image_url") or "amazon.in" not in product.get("source", ""):
+                continue
+
+            try:
+                image_data = cached_tavily_search(
+                    product["title"],
+                    search_depth="basic",
+                    max_results=3,
+                    include_domains=["amazon.in"],
+                    include_images=True
+                )
+
+                for image_url in image_data.get("images", []):
+                    if (
+                        isinstance(image_url, str)
+                        and image_url.startswith("https://")
+                        and "media-amazon.com" in image_url
+                    ):
+                        product["image_url"] = image_url
+                        break
+
+            except Exception as error:
+                print("SHOPPING DEBUG: Amazon image lookup failed:", error)
+
         print("SHOPPING DEBUG: Images extracted =", sum(bool(p["image_url"]) for p in results))
         print("SHOPPING DEBUG: Products before image filtering =", len(results))
 
         # Hide products without an available product image.
-        results = [product for product in results if product["image_url"]]
+        # Keep products even when Render cannot extract their images.
 
         return {
             "query": q,
